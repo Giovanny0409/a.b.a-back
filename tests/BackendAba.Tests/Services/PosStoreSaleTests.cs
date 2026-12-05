@@ -1,13 +1,15 @@
 using BackendAba.Models;
 using BackendAba.Services;
 using BackendAba.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
 using static BackendAba.Tests.Infrastructure.Requests;
 
 namespace BackendAba.Tests.Services;
 
-public sealed class PosStoreSaleTests : IDisposable
+[Collection(PostgresCollection.Name)]
+public sealed class PosStoreSaleTests(PostgresFixture postgres) : IDisposable
 {
-    private readonly TestDatabase database = new();
+    private readonly TestDatabase database = new(postgres);
 
     public void Dispose() => database.Dispose();
 
@@ -309,6 +311,51 @@ public sealed class PosStoreSaleTests : IDisposable
         using var db = database.CreateContext();
         Assert.All(db.BagLots, lot => Assert.Equal(BagStatus.Sold, lot.Status));
         Assert.Equal(0, Assert.Single(NewStore().GetInventory()).SealedBags);
+    }
+
+    [Fact]
+    public async Task Dos_cajas_que_cobran_el_unico_bulto_al_mismo_tiempo_lo_venden_una_sola_vez()
+    {
+        var productId = BuyBags();
+        var rendezvous = new SaveChangesRendezvous(2);
+        rendezvous.Arm();
+
+        Task<Exception?> Charge() => Task.Run(() =>
+        {
+            try
+            {
+                new PosStore(database.CreateContext(rendezvous)).RegisterSaleBatch(Sale(Line(productId, SaleUnit.Bag, 1)));
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return ex;
+            }
+        });
+
+        var results = await Task.WhenAll(Charge(), Charge());
+
+        Assert.Single(results, result => result is null);
+        Assert.IsType<DbUpdateConcurrencyException>(Assert.Single(results, result => result is not null));
+        using var db = database.CreateContext();
+        Assert.Single(db.Sales);
+        Assert.Single(db.SaleLines);
+        Assert.Equal(BagStatus.Sold, Assert.Single(db.BagLots).Status);
+    }
+
+    [Fact]
+    public async Task Al_volver_a_cobrar_la_venta_rechazada_dice_que_no_hay_inventario()
+    {
+        var productId = BuyBags();
+        var rendezvous = new SaveChangesRendezvous(2);
+        rendezvous.Arm();
+        Task Charge() => Task.Run(() => new PosStore(database.CreateContext(rendezvous)).RegisterSaleBatch(Sale(Line(productId, SaleUnit.Bag, 1))));
+        await Assert.ThrowsAnyAsync<Exception>(() => Task.WhenAll(Charge(), Charge()));
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            NewStore().RegisterSaleBatch(Sale(Line(productId, SaleUnit.Bag, 1))));
+
+        Assert.Equal("No hay inventario suficiente para esta venta.", error.Message);
     }
 
     [Fact]

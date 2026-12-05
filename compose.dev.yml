@@ -1,0 +1,24 @@
+# Base de datos de desarrollo: solo PostgreSQL, publicado únicamente en esta máquina.
+# Se levanta con `docker compose -f compose.dev.yml up -d --wait` (npm start y Playwright lo hacen solos).
+# La contraseña es solo de desarrollo; las de producción van en el compose de despliegue.
+name: aba-dev
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: aba
+      POSTGRES_USER: aba
+      POSTGRES_PASSWORD: aba_dev
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - aba_pg_dev:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aba -d aba"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  aba_pg_dev:

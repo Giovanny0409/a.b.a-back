@@ -1,6 +1,7 @@
 using BackendAba.Models;
 using BackendAba.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 
 namespace BackendAba.Controllers;
 
@@ -8,6 +9,9 @@ namespace BackendAba.Controllers;
 [Route("api/sales")]
 public sealed class SalesController(PosStore store) : ControllerBase
 {
+    // Otra venta cambió el lote entre la lectura y la escritura: no se registró nada y el cajero vuelve a cobrar.
+    private const string InventoryChangedMessage = "El inventario cambió mientras se cobraba. Intenta de nuevo.";
+
     [HttpGet]
     public ActionResult<IReadOnlyList<SaleRecord>> GetAll()
     {
@@ -39,6 +43,10 @@ public sealed class SalesController(PosStore store) : ControllerBase
         {
             return BadRequest(new { message = ex.Message });
         }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = InventoryChangedMessage });
+        }
     }
 
     [HttpPost("batch")]
@@ -51,6 +59,10 @@ public sealed class SalesController(PosStore store) : ControllerBase
         catch (InvalidOperationException ex)
         {
             return BadRequest(new { message = ex.Message });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = InventoryChangedMessage });
         }
     }
 }

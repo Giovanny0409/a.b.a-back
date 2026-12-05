@@ -28,14 +28,18 @@
 ## Stack del proyecto
 
 - **ASP.NET Core 9** (Web API, controladores).
-- **Entity Framework Core 9 + SQLite** (`aba.db`, generado localmente — no se versiona).
+- **Entity Framework Core 9 + PostgreSQL 17** (Npgsql, nombres en `snake_case`). En desarrollo la base corre en
+  Docker con `compose.dev.yml` (`docker compose -f compose.dev.yml up -d --wait`); **Docker Desktop es requisito**
+  para `dotnet run` y `dotnet test`. La cadena de conexión de desarrollo está en `appsettings.Development.json`;
+  `appsettings.json` no lleva ninguna (en producción llega por `ConnectionStrings__DefaultConnection`).
 - **Migraciones de EF Core** para el esquema (`dotnet ef migrations add <Nombre>`, aplicadas con `Database.Migrate()`
   en `Program.cs`). No usar `EnsureCreated()` — no soporta cambios de esquema sobre una base ya existente.
 - **Serilog** para logging (consola + archivo en `logs/`, no versionado).
 - **Swashbuckle/Swagger** para explorar la API en `http://localhost:5028/swagger`.
 - **xUnit** en `tests/BackendAba.Tests` (en `backend-aba.sln`; `backend-aba.csproj` excluye `tests/**`):
-  `PosStore` contra SQLite en memoria con las migraciones reales, y la API por HTTP con
-  `WebApplicationFactory<Program>`. Nunca usan `aba.db`. Se corren con `dotnet test` desde la raíz.
+  `PosStore` con las migraciones reales, y la API por HTTP con `WebApplicationFactory<Program>`, contra un
+  PostgreSQL desechable de **Testcontainers** (`PostgresFixture`: un contenedor por corrida, una base por prueba
+  copiada de una plantilla migrada). Nunca usan la base de desarrollo. Se corren con `dotnet test` desde la raíz.
 
 ## Flujo de trabajo Git
 
@@ -80,14 +84,20 @@ prueba que falla por algo anterior al cambio se registra en `../a.b.a-front/docs
 - **Un lote = un costo**: el patrón de costeo por lote (`BagLotEntity` para bultos, `UnitLotEntity` para productos
   varios) es el único mecanismo de costo/ganancia del sistema — no introducir un camino alterno de costo promedio
   sin lote.
-- **Nombres duplicados se resuelven, no se acumulan**: productos y proveedores se buscan por nombre (trim,
-  case-insensitive) antes de crear uno nuevo, tanto en altas explícitas como en altas implícitas desde una compra.
+- **Nombres duplicados se resuelven, no se acumulan**: productos y proveedores se buscan por `NormalizedName`
+  (`NameNormalizer.Normalize`: sin espacios de más, sin acentos, en minúsculas) antes de crear uno nuevo, primero en
+  lo agregado en la misma operación y después en la base, tanto en altas explícitas como en altas implícitas desde
+  una compra. El índice único de la base es la última defensa.
+- **Fechas en UTC**: se escribe `DateTime.UtcNow`; la base guarda `timestamptz` y la API responde con `Z`.
 - **No dejar migraciones a medias**: todo cambio de modelo va acompañado de su migración de EF Core en el mismo
   cambio; no se difiere para "después".
 
 ## Base de datos local
 
-- `aba.db` es local y desechable — se regenera con `dotnet run` (aplica migraciones + siembra 3 productos de demo
-  vía `PosStore.Seed`). No se versiona (ver `.gitignore`).
-- Si cambias el modelo: genera la migración (`dotnet ef migrations add <Nombre>`), y si tu copia de `aba.db` quedó
-  con un esquema viejo incompatible, bórrala y deja que la app la regenere.
+- La base de desarrollo es el PostgreSQL de `compose.dev.yml`, con sus datos en el volumen `aba_pg_dev`. `dotnet run`
+  aplica las migraciones y siembra 3 productos de demo vía `PosStore.Seed` si está vacía. Hasta la entrega todo lo
+  que hay ahí es de prueba (D-06).
+- Si cambias el modelo: genera la migración (`dotnet ef migrations add <Nombre>`; la herramienta se instala con
+  `dotnet tool install --global dotnet-ef --version 9.0.9`) y revisa su SQL con `dotnet ef migrations script`.
+- Empezar de cero borra todos los datos de desarrollo (`docker compose -f compose.dev.yml down -v`): se pregunta
+  antes, igual que cualquier acción difícil de revertir.

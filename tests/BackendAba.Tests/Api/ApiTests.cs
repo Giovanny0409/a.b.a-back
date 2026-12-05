@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using BackendAba.Tests.Infrastructure;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
 
 namespace BackendAba.Tests.Api;
 
@@ -9,6 +11,7 @@ namespace BackendAba.Tests.Api;
 /// Prueba la API por HTTP: rutas, códigos de respuesta y nombres de propiedades en camelCase, que es
 /// el contrato que consumen core/pos.models.ts y core/pos-api.service.ts del front.
 /// </summary>
+[Collection(PostgresCollection.Name)]
 public sealed class ApiTests : IDisposable
 {
     // Productos de la siembra (PosStore.Seed): Maiz quebrado con dos bultos de precios distintos y
@@ -17,11 +20,14 @@ public sealed class ApiTests : IDisposable
     private const string SeededProductId = "10000000-0000-0000-0000-000000000001";
     private const string SingleBagProductId = "10000000-0000-0000-0000-000000000003";
 
-    private readonly ApiFactory factory = new();
+    private readonly PostgresFixture postgres;
+    private readonly ApiFactory factory;
     private readonly HttpClient client;
 
-    public ApiTests()
+    public ApiTests(PostgresFixture postgres)
     {
+        this.postgres = postgres;
+        factory = new ApiFactory(postgres);
         client = factory.CreateClient();
     }
 
@@ -153,6 +159,49 @@ public sealed class ApiTests : IDisposable
         var item = (await GetJson("/api/inventory")).EnumerateArray()
             .Single(entry => entry.GetProperty("product").GetProperty("id").GetString() == SingleBagProductId);
         Assert.Equal(0, item.GetProperty("sealedBags").GetInt32());
+    }
+
+    [Fact]
+    public async Task La_fecha_de_una_venta_llega_del_historial_en_UTC_con_Z()
+    {
+        var before = DateTime.UtcNow.AddSeconds(-1);
+        await client.PostAsJsonAsync("/api/sales/batch", new
+        {
+            customer = "Juan",
+            sellerId = "0409",
+            lines = new[] { new { productId = SingleBagProductId, unit = "bag", quantity = 1 } }
+        });
+
+        var soldAt = (await GetJson("/api/history/sales"))[0].GetProperty("soldAt").GetString()!;
+
+        Assert.EndsWith("Z", soldAt);
+        var instant = DateTime.Parse(soldAt, null, System.Globalization.DateTimeStyles.RoundtripKind);
+        Assert.InRange(instant, before, DateTime.UtcNow.AddSeconds(1));
+    }
+
+    [Theory]
+    [InlineData("/api/sales")]
+    [InlineData("/api/sales/batch")]
+    public async Task Dos_cajas_que_cobran_el_unico_bulto_al_mismo_tiempo_una_recibe_409(string url)
+    {
+        var rendezvous = new SaveChangesRendezvous(2);
+        using var concurrentFactory = new ApiFactory(postgres, rendezvous);
+        using var concurrentClient = concurrentFactory.CreateClient();
+        rendezvous.Arm();
+        object body = url.EndsWith("batch")
+            ? new { customer = "Juan", sellerId = "0409", lines = new[] { new { productId = SingleBagProductId, unit = "bag", quantity = 1 } } }
+            : new { customer = "Juan", sellerId = "0409", productId = SingleBagProductId, unit = "bag", quantity = 1 };
+
+        var responses = await Task.WhenAll(
+            concurrentClient.PostAsJsonAsync(url, body),
+            concurrentClient.PostAsJsonAsync(url, body));
+
+        Assert.Single(responses, response => response.StatusCode == HttpStatusCode.OK);
+        var conflict = Assert.Single(responses, response => response.StatusCode == HttpStatusCode.Conflict);
+        var error = await conflict.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("El inventario cambió mientras se cobraba. Intenta de nuevo.", error.GetProperty("message").GetString());
+        var sales = await concurrentClient.GetFromJsonAsync<JsonElement>("/api/sales");
+        Assert.Equal(1, sales.GetArrayLength());
     }
 
     [Fact]
@@ -305,6 +354,25 @@ public sealed class ApiTests : IDisposable
         });
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Dar_de_alta_un_producto_que_ya_existe_responde_400_con_mensaje()
+    {
+        var response = await client.PostAsJsonAsync("/api/products", new { name = "Maíz Quebrado", category = "Grano", minBags = 0 });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("Ya existe el producto Maiz quebrado.", body.GetProperty("message").GetString());
+    }
+
+    [Fact]
+    public void Sin_cadena_de_conexion_la_API_no_arranca()
+    {
+        using var withoutConnection = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(builder => builder.UseEnvironment("Production"));
+
+        Assert.ThrowsAny<Exception>(() => withoutConnection.CreateClient());
     }
 
     [Fact]
