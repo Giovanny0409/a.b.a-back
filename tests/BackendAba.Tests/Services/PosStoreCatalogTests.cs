@@ -1,13 +1,15 @@
 using BackendAba.Models;
 using BackendAba.Services;
 using BackendAba.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
 using static BackendAba.Tests.Infrastructure.Requests;
 
 namespace BackendAba.Tests.Services;
 
-public sealed class PosStoreCatalogTests : IDisposable
+[Collection(PostgresCollection.Name)]
+public sealed class PosStoreCatalogTests(PostgresFixture postgres) : IDisposable
 {
-    private readonly TestDatabase database = new();
+    private readonly TestDatabase database = new(postgres);
 
     public void Dispose() => database.Dispose();
 
@@ -153,6 +155,61 @@ public sealed class PosStoreCatalogTests : IDisposable
 
         Assert.False(authorization.Authorized);
         Assert.Null(authorization.Seller);
+    }
+
+    [Fact]
+    public void Rechaza_dar_de_alta_un_producto_que_ya_existe_escrito_distinto()
+    {
+        NewStore().AddProduct(new CreateProductRequest("Maiz quebrado", "Grano", 0));
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            NewStore().AddProduct(new CreateProductRequest("Maíz  Quebrado", "Grano", 0)));
+
+        Assert.Equal("Ya existe el producto Maiz quebrado.", error.Message);
+        Assert.Single(NewStore().GetProducts());
+    }
+
+    [Fact]
+    public void Todo_lo_que_se_agrega_guarda_cuando_se_creo_en_UTC()
+    {
+        var before = DateTime.UtcNow.AddSeconds(-1);
+        var bagId = NewStore().RegisterPurchase(Purchase(BagLine(bags: 1), UnitLine()))[0].ProductId;
+        NewStore().RegisterSaleBatch(Sale(Line(bagId, SaleUnit.Kg, 1)));
+        NewStore().RegisterExpense(new RegisterExpenseRequest("Luz", "Luz", ExpenseArea.General, 300m, null));
+        var after = DateTime.UtcNow.AddSeconds(1);
+
+        using var db = database.CreateContext();
+        var stamps = db.Products.Select(item => item.CreatedAt)
+            .Concat(db.Suppliers.Select(item => item.CreatedAt))
+            .Concat(db.BagLots.Select(item => item.CreatedAt))
+            .Concat(db.UnitLots.Select(item => item.CreatedAt))
+            .Concat(db.Purchases.Select(item => item.CreatedAt))
+            .Concat(db.Sales.Select(item => item.CreatedAt))
+            .Concat(db.SaleLines.Select(item => item.CreatedAt))
+            .Concat(db.Expenses.Select(item => item.CreatedAt))
+            .ToList();
+        Assert.Equal(10, stamps.Count);
+        Assert.All(stamps, stamp =>
+        {
+            Assert.Equal(DateTimeKind.Utc, stamp.Kind);
+            Assert.InRange(stamp, before, after);
+        });
+    }
+
+    [Fact]
+    public void La_base_rechaza_un_bulto_con_mas_kilos_restantes_que_marcados()
+    {
+        var productId = NewStore().RegisterPurchase(Purchase(BagLine(bags: 1)))[0].ProductId;
+
+        using (var db = database.CreateContext())
+        {
+            var lot = db.BagLots.Single();
+            lot.RemainingKg = lot.MarkedKg + 1;
+            Assert.Throws<DbUpdateException>(() => db.SaveChanges());
+        }
+
+        using var check = database.CreateContext();
+        Assert.Equal(40m, check.BagLots.Single(lot => lot.ProductId == productId).RemainingKg);
     }
 
     [Fact]
