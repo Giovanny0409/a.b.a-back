@@ -43,8 +43,17 @@ builder.Services.AddCors(options =>
     });
 });
 
-builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseSqlite(builder.Configuration.GetConnectionString("DefaultConnection")));
+var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+if (string.IsNullOrWhiteSpace(connectionString))
+{
+    Log.Fatal("Falta la cadena de conexión ConnectionStrings:DefaultConnection. En desarrollo viene de " +
+        "appsettings.Development.json; en producción, de la variable ConnectionStrings__DefaultConnection.");
+    Log.CloseAndFlush();
+    Environment.ExitCode = 1;
+    return;
+}
+
+builder.Services.AddDbContext<AppDbContext>(options => AppDbContext.Configure(options, connectionString));
 builder.Services.AddScoped<PosStore>();
 
 var app = builder.Build();

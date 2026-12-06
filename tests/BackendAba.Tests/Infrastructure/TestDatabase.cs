@@ -1,37 +1,18 @@
 using BackendAba.Data;
-using Microsoft.Data.Sqlite;
-using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace BackendAba.Tests.Infrastructure;
 
 /// <summary>
-/// Base SQLite en memoria con las migraciones reales. Vive mientras la conexión esté abierta, así que
-/// cada prueba tiene la suya y nunca toca aba.db.
+/// Base propia de una prueba, copiada de la plantilla migrada de <see cref="PostgresFixture"/>. Se borra
+/// al terminar la prueba.
 /// </summary>
-public sealed class TestDatabase : IDisposable
+public sealed class TestDatabase(PostgresFixture postgres) : IDisposable
 {
-    private readonly SqliteConnection connection;
+    private readonly string connectionString = postgres.CreateDatabase();
 
-    public TestDatabase()
-    {
-        connection = new SqliteConnection("DataSource=:memory:");
-        connection.Open();
+    public AppDbContext CreateContext(params IInterceptor[] interceptors) =>
+        PostgresFixture.CreateContext(connectionString, interceptors);
 
-        using var db = CreateContext();
-        db.Database.Migrate();
-    }
-
-    public AppDbContext CreateContext()
-    {
-        var options = new DbContextOptionsBuilder<AppDbContext>()
-            .UseSqlite(connection)
-            .Options;
-
-        return new AppDbContext(options);
-    }
-
-    public void Dispose()
-    {
-        connection.Dispose();
-    }
+    public void Dispose() => postgres.DropDatabase(connectionString);
 }

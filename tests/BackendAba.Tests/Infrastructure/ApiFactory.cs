@@ -1,29 +1,32 @@
 using BackendAba.Data;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace BackendAba.Tests.Infrastructure;
 
 /// <summary>
-/// Levanta la API completa (Program.cs) en memoria, con su AppDbContext sobre una base SQLite en memoria
-/// propia. El arranque aplica las migraciones y la siembra sobre esa base, nunca sobre aba.db.
+/// Levanta la API completa (Program.cs) en memoria, con su AppDbContext sobre una base propia copiada de la
+/// plantilla de <see cref="PostgresFixture"/>. El arranque aplica las migraciones y la siembra sobre esa
+/// base, nunca sobre la de desarrollo.
 /// </summary>
-public sealed class ApiFactory : WebApplicationFactory<Program>
+public sealed class ApiFactory(PostgresFixture postgres, params IInterceptor[] interceptors) : WebApplicationFactory<Program>
 {
-    private readonly SqliteConnection connection = new("DataSource=:memory:");
+    private readonly string connectionString = postgres.CreateDatabase();
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        connection.Open();
-
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<DbContextOptions<AppDbContext>>();
             services.RemoveAll<AppDbContext>();
-            services.AddDbContext<AppDbContext>(options => options.UseSqlite(connection));
+            services.AddDbContext<AppDbContext>(options =>
+            {
+                AppDbContext.Configure(options, connectionString);
+                options.AddInterceptors(interceptors);
+            });
         });
     }
 
@@ -32,7 +35,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         base.Dispose(disposing);
         if (disposing)
         {
-            connection.Dispose();
+            postgres.DropDatabase(connectionString);
         }
     }
 }
