@@ -23,7 +23,14 @@ public sealed class ProductsController(PosStore store) : ControllerBase
     [HttpPost]
     public ActionResult<Product> Create(CreateProductRequest request)
     {
-        var product = store.AddProduct(request);
-        return CreatedAtAction(nameof(GetAll), new { id = product.Id }, product);
+        try
+        {
+            var product = store.AddProduct(request);
+            return CreatedAtAction(nameof(GetAll), new { id = product.Id }, product);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 }

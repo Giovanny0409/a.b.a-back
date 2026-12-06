@@ -1,6 +1,7 @@
 using BackendAba.Data;
 using BackendAba.Models;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace BackendAba.Services;
 
@@ -30,16 +31,25 @@ public sealed class PosStore(AppDbContext db)
 
     public Product AddProduct(CreateProductRequest request)
     {
+        var name = request.Name.Trim();
+        var normalizedName = NameNormalizer.Normalize(name);
+        var existing = db.Products.FirstOrDefault(product => product.NormalizedName == normalizedName);
+        if (existing is not null)
+        {
+            throw new InvalidOperationException($"Ya existe el producto {existing.Name}.");
+        }
+
         var product = new ProductEntity
         {
-            Id = Guid.NewGuid(),
-            Name = request.Name.Trim(),
+            Id = Guid.CreateVersion7(),
+            Name = name,
+            NormalizedName = normalizedName,
             Category = request.Category.Trim(),
             MinBags = request.MinBags
         };
 
         db.Products.Add(product);
-        db.SaveChanges();
+        SaveRejectingDuplicateNames("Otra persona registró el mismo producto al mismo tiempo. Intenta de nuevo.");
 
         return ToModel(product);
     }
@@ -133,7 +143,7 @@ public sealed class PosStore(AppDbContext db)
 
                 var newLots = Enumerable.Range(0, bagCount).Select(_ => new BagLotEntity
                 {
-                    Id = Guid.NewGuid(),
+                    Id = Guid.CreateVersion7(),
                     ProductId = product.Id,
                     SupplierId = supplier.Id,
                     PurchasedAt = purchasedAt,
@@ -149,7 +159,7 @@ public sealed class PosStore(AppDbContext db)
 
                 records.Add(new PurchaseEntity
                 {
-                    Id = Guid.NewGuid(),
+                    Id = Guid.CreateVersion7(),
                     PurchasedAt = purchasedAt,
                     Kind = PurchaseKind.Bag,
                     ProductId = product.Id,
@@ -166,7 +176,7 @@ public sealed class PosStore(AppDbContext db)
             {
                 var unitLot = new UnitLotEntity
                 {
-                    Id = Guid.NewGuid(),
+                    Id = Guid.CreateVersion7(),
                     ProductId = product.Id,
                     SupplierId = supplier.Id,
                     PurchasedAt = purchasedAt,
@@ -180,7 +190,7 @@ public sealed class PosStore(AppDbContext db)
 
                 records.Add(new PurchaseEntity
                 {
-                    Id = Guid.NewGuid(),
+                    Id = Guid.CreateVersion7(),
                     PurchasedAt = purchasedAt,
                     Kind = PurchaseKind.Unit,
                     ProductId = product.Id,
@@ -196,7 +206,7 @@ public sealed class PosStore(AppDbContext db)
         }
 
         db.Purchases.AddRange(records);
-        db.SaveChanges();
+        SaveRejectingDuplicateNames("Otra compra registró el mismo producto o proveedor al mismo tiempo. Intenta de nuevo.");
 
         return records.Select(record => ToModel(record, supplier)).ToList();
     }
@@ -236,7 +246,9 @@ public sealed class PosStore(AppDbContext db)
 
             ApplySaleToInventory(line.ProductId, line.Unit, line.Quantity);
             // Las búsquedas de lote filtran en la base: la siguiente línea debe ver este descuento.
-            // Si una línea posterior no alcanza, la transacción se revierte completa.
+            // Si una línea posterior no alcanza, la transacción se revierte completa. Si otra venta cambió el
+            // lote desde que se leyó (Version, xmin), sale DbUpdateConcurrencyException sin Commit: no se
+            // registra nada y el controlador responde 409.
             db.SaveChanges();
 
             saleLines.Add(new SaleLineEntity
@@ -255,7 +267,7 @@ public sealed class PosStore(AppDbContext db)
 
         var sale = new SaleEntity
         {
-            Id = Guid.NewGuid(),
+            Id = Guid.CreateVersion7(),
             SoldAt = soldAt,
             Customer = $"{customer} | Vendedor: {seller.Name}",
             Total = saleLines.Sum(line => line.Total),
@@ -329,7 +341,7 @@ public sealed class PosStore(AppDbContext db)
     {
         var expense = new ExpenseEntity
         {
-            Id = Guid.NewGuid(),
+            Id = Guid.CreateVersion7(),
             ExpenseAt = DateTime.UtcNow,
             Concept = request.Concept.Trim(),
             Category = request.Category.Trim(),
@@ -381,7 +393,7 @@ public sealed class PosStore(AppDbContext db)
             var pieceTotal = unitLot.SalePricePiece * quantity;
 
             return new SaleLine(
-                Guid.NewGuid(),
+                Guid.CreateVersion7(),
                 product.Id,
                 product.Name,
                 unit,
@@ -405,7 +417,7 @@ public sealed class PosStore(AppDbContext db)
         var total = unitPrice * quantity;
 
         return new SaleLine(
-            Guid.NewGuid(),
+            Guid.CreateVersion7(),
             product.Id,
             product.Name,
             unit,
@@ -434,12 +446,14 @@ public sealed class PosStore(AppDbContext db)
     private SupplierEntity FindOrCreateSupplier(PurchaseSupplierRequest request)
     {
         var name = string.IsNullOrWhiteSpace(request.Name) ? "Sin proveedor" : request.Name.Trim();
-        var phone = request.Phone?.Trim() ?? string.Empty;
+        var normalizedName = NameNormalizer.Normalize(name);
+        var phone = string.IsNullOrWhiteSpace(request.Phone) ? null : request.Phone.Trim();
 
-        var existing = db.Suppliers.FirstOrDefault(supplier => supplier.Name.ToLower() == name.ToLower());
+        var existing = db.Suppliers.Local.FirstOrDefault(supplier => supplier.NormalizedName == normalizedName)
+            ?? db.Suppliers.FirstOrDefault(supplier => supplier.NormalizedName == normalizedName);
         if (existing is not null)
         {
-            if (!string.IsNullOrWhiteSpace(phone) && existing.Phone != phone)
+            if (phone is not null && existing.Phone != phone)
             {
                 existing.Phone = phone;
             }
@@ -449,8 +463,9 @@ public sealed class PosStore(AppDbContext db)
 
         var supplier = new SupplierEntity
         {
-            Id = Guid.NewGuid(),
+            Id = Guid.CreateVersion7(),
             Name = name,
+            NormalizedName = normalizedName,
             Phone = phone
         };
 
@@ -461,8 +476,11 @@ public sealed class PosStore(AppDbContext db)
     private ProductEntity FindOrCreateProduct(string productName, string? category, PurchaseKind purchaseKind)
     {
         var name = productName.Trim();
+        var normalizedName = NameNormalizer.Normalize(name);
         var kind = purchaseKind == PurchaseKind.Unit ? ProductKind.Unit : ProductKind.Bag;
-        var existing = db.Products.FirstOrDefault(product => product.Name.ToLower() == name.ToLower());
+        // Primero lo agregado en esta misma compra, que aún no se guarda (P-31); después la base.
+        var existing = db.Products.Local.FirstOrDefault(product => product.NormalizedName == normalizedName)
+            ?? db.Products.FirstOrDefault(product => product.NormalizedName == normalizedName);
         if (existing is not null)
         {
             // El tipo se fija en la primera compra: una compra no lo cambia.
@@ -478,8 +496,9 @@ public sealed class PosStore(AppDbContext db)
 
         var product = new ProductEntity
         {
-            Id = Guid.NewGuid(),
+            Id = Guid.CreateVersion7(),
             Name = name,
+            NormalizedName = normalizedName,
             Category = string.IsNullOrWhiteSpace(category) ? "General" : category.Trim(),
             MinBags = 0,
             Kind = kind
@@ -487,6 +506,22 @@ public sealed class PosStore(AppDbContext db)
 
         db.Products.Add(product);
         return product;
+    }
+
+    /// <summary>
+    /// Guarda, y si el índice único de nombres rechaza un producto o proveedor que otra petición acaba de
+    /// crear con el mismo nombre (23505), lo explica con <paramref name="message"/>.
+    /// </summary>
+    private void SaveRejectingDuplicateNames(string message)
+    {
+        try
+        {
+            db.SaveChanges();
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            throw new InvalidOperationException(message, ex);
+        }
     }
 
     private static string NormalizeSellerId(string? sellerId)
@@ -501,12 +536,12 @@ public sealed class PosStore(AppDbContext db)
             return;
         }
 
-        var maiz = new ProductEntity { Id = Guid.Parse("10000000-0000-0000-0000-000000000001"), Name = "Maiz quebrado", Category = "Grano", MinBags = 4, Kind = ProductKind.Bag };
-        var engorda = new ProductEntity { Id = Guid.Parse("10000000-0000-0000-0000-000000000002"), Name = "Alimento engorda", Category = "Balanceado", MinBags = 5, Kind = ProductKind.Bag };
-        var salvado = new ProductEntity { Id = Guid.Parse("10000000-0000-0000-0000-000000000003"), Name = "Salvado de trigo", Category = "Forraje", MinBags = 3, Kind = ProductKind.Bag };
+        var maiz = SeedProduct("10000000-0000-0000-0000-000000000001", "Maiz quebrado", "Grano", 4);
+        var engorda = SeedProduct("10000000-0000-0000-0000-000000000002", "Alimento engorda", "Balanceado", 5);
+        var salvado = SeedProduct("10000000-0000-0000-0000-000000000003", "Salvado de trigo", "Forraje", 3);
         var now = DateTime.UtcNow;
 
-        var supplier = new SupplierEntity { Id = Guid.Parse("20000000-0000-0000-0000-000000000001"), Name = "Carga inicial", Phone = string.Empty };
+        var supplier = new SupplierEntity { Id = Guid.Parse("20000000-0000-0000-0000-000000000001"), Name = "Carga inicial", NormalizedName = NameNormalizer.Normalize("Carga inicial") };
 
         db.Products.AddRange(maiz, engorda, salvado);
         db.Suppliers.Add(supplier);
@@ -519,11 +554,24 @@ public sealed class PosStore(AppDbContext db)
         db.SaveChanges();
     }
 
+    private static ProductEntity SeedProduct(string id, string name, string category, int minBags)
+    {
+        return new ProductEntity
+        {
+            Id = Guid.Parse(id),
+            Name = name,
+            NormalizedName = NameNormalizer.Normalize(name),
+            Category = category,
+            MinBags = minBags,
+            Kind = ProductKind.Bag
+        };
+    }
+
     private static BagLotEntity DemoLot(Guid productId, Guid supplierId, DateTime purchasedAt, decimal markedKg, decimal purchaseCost, decimal salePriceBag, decimal salePriceKg)
     {
         return new BagLotEntity
         {
-            Id = Guid.NewGuid(),
+            Id = Guid.CreateVersion7(),
             ProductId = productId,
             SupplierId = supplierId,
             PurchasedAt = purchasedAt,
@@ -548,7 +596,7 @@ public sealed class PosStore(AppDbContext db)
             lot.ProductId,
             lot.Supplier?.Name ?? string.Empty,
             lot.Supplier?.Name,
-            lot.Supplier?.Phone,
+            PhoneOf(lot.Supplier),
             lot.PurchasedAt,
             lot.MarkedKg,
             lot.PurchaseCost,
@@ -569,7 +617,7 @@ public sealed class PosStore(AppDbContext db)
             purchase.Category,
             supplier?.Name ?? string.Empty,
             supplier?.Name,
-            supplier?.Phone,
+            PhoneOf(supplier),
             purchase.Bags,
             purchase.Quantity,
             purchase.MarkedKg,
@@ -581,6 +629,9 @@ public sealed class PosStore(AppDbContext db)
         var lines = sale.Lines.Select(line => new SaleLine(line.Id, line.ProductId, line.ProductName, line.Unit, line.Quantity, line.UnitPrice, line.Cost, line.Total, line.Profit)).ToList();
         return new SaleRecord(sale.Id, sale.SoldAt, sale.Customer, lines, sale.Total, sale.Cost, sale.Profit);
     }
+
+    /// <summary>El teléfono es opcional en la base; la API sigue mandando "" cuando no hay.</summary>
+    private static string? PhoneOf(SupplierEntity? supplier) => supplier is null ? null : supplier.Phone ?? string.Empty;
 
     private static ExpenseRecord ToModel(ExpenseEntity expense)
     {

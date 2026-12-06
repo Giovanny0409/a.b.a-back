@@ -5,9 +5,10 @@ using static BackendAba.Tests.Infrastructure.Requests;
 
 namespace BackendAba.Tests.Services;
 
-public sealed class PosStorePurchaseTests : IDisposable
+[Collection(PostgresCollection.Name)]
+public sealed class PosStorePurchaseTests(PostgresFixture postgres) : IDisposable
 {
-    private readonly TestDatabase database = new();
+    private readonly TestDatabase database = new(postgres);
 
     public void Dispose() => database.Dispose();
 
@@ -30,7 +31,8 @@ public sealed class PosStorePurchaseTests : IDisposable
         Assert.Equal("5551234567", record.SupplierPhone);
 
         using var db = database.CreateContext();
-        Assert.Single(db.Products);
+        Assert.Equal(7, record.Id.Version);
+        Assert.Equal(7, Assert.Single(db.Products).Id.Version);
         Assert.Single(db.Suppliers);
         var lots = db.BagLots.ToList();
         Assert.Equal(3, lots.Count);
@@ -126,6 +128,72 @@ public sealed class PosStorePurchaseTests : IDisposable
     }
 
     [Fact]
+    public void Dos_lineas_del_mismo_producto_nuevo_crean_un_solo_producto()
+    {
+        var records = NewStore().RegisterPurchase(Purchase(
+            BagLine(productName: "Avena Rolada", bags: 2),
+            BagLine(productName: "avena  rolada ", bags: 3)));
+
+        Assert.Equal(records[0].ProductId, records[1].ProductId);
+        using var db = database.CreateContext();
+        var product = Assert.Single(db.Products);
+        Assert.Equal("Avena Rolada", product.Name);
+        Assert.Equal(5, db.BagLots.Count(lot => lot.ProductId == product.Id));
+    }
+
+    [Fact]
+    public void Dos_lineas_de_un_producto_nuevo_con_tipos_distintos_se_rechazan_sin_crear_nada()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            NewStore().RegisterPurchase(Purchase(BagLine(productName: "Avena Rolada"), UnitLine(productName: "Avena Rolada"))));
+
+        Assert.Equal("El producto Avena Rolada es de bultos.", error.Message);
+        using var db = database.CreateContext();
+        Assert.Empty(db.Products);
+        Assert.Empty(db.Purchases);
+    }
+
+    [Fact]
+    public void Reutiliza_producto_y_proveedor_escritos_con_acentos_y_espacios_distintos()
+    {
+        NewStore().RegisterPurchase(Purchase("forrajeria lopez", "555", BagLine(productName: "maiz quebrado")));
+        NewStore().RegisterPurchase(Purchase("Forrajería  López", "555", BagLine(productName: "Maíz  Quebrado")));
+
+        using var db = database.CreateContext();
+        Assert.Equal("maiz quebrado", Assert.Single(db.Products).Name);
+        Assert.Equal("forrajeria lopez", Assert.Single(db.Suppliers).Name);
+    }
+
+    [Fact]
+    public async Task Dos_compras_que_crean_el_mismo_producto_al_mismo_tiempo_registran_solo_una()
+    {
+        var rendezvous = new SaveChangesRendezvous(2);
+        rendezvous.Arm();
+
+        Task<Exception?> Buy(string supplier) => Task.Run(() =>
+        {
+            try
+            {
+                new PosStore(database.CreateContext(rendezvous)).RegisterPurchase(Purchase(supplier, null, BagLine(productName: "Avena Rolada")));
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return ex;
+            }
+        });
+
+        var results = await Task.WhenAll(Buy("Granos del Norte"), Buy("Forrajería López"));
+
+        Assert.Single(results, result => result is null);
+        var error = Assert.IsType<InvalidOperationException>(Assert.Single(results, result => result is not null));
+        Assert.Equal("Otra compra registró el mismo producto o proveedor al mismo tiempo. Intenta de nuevo.", error.Message);
+        using var db = database.CreateContext();
+        Assert.Single(db.Products);
+        Assert.Single(db.Purchases);
+    }
+
+    [Fact]
     public void Actualiza_el_telefono_de_un_proveedor_existente_si_llega_uno_distinto()
     {
         NewStore().RegisterPurchase(Purchase("Granos del Norte", "555", BagLine()));
@@ -143,6 +211,8 @@ public sealed class PosStorePurchaseTests : IDisposable
         Assert.Equal("Sin proveedor", record.SupplierName);
         Assert.Equal(string.Empty, record.SupplierPhone);
         Assert.Equal("General", record.Category);
+        using var db = database.CreateContext();
+        Assert.Null(Assert.Single(db.Suppliers).Phone);
     }
 
     [Fact]
